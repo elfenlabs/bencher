@@ -9,3 +9,4 @@ build/
 # Test artifacts (should be in user's project, not here)
 .bench-worktrees/
 .bench-results/
+.bencher.json
