@@ -583,6 +583,8 @@ Configuration:
                         help='Compare benchmarks across the last N commits')
     parser.add_argument('-m', '--multi', nargs='+', metavar='REF',
                         help='Compare benchmarks across multiple specified commits')
+    parser.add_argument('-f', '--filter', metavar='PATTERN',
+                        help='Filter tests/benchmarks by pattern (forwarded to --gtest_filter)')
     
     args = parser.parse_args()
     
@@ -654,6 +656,12 @@ Configuration:
     # Override with CLI args
     if args.target:
         config['benchmark_target'] = args.target
+    
+    if args.filter:
+        # Append gtest_filter to benchmark_args
+        benchmark_args = config.get('benchmark_args', [])
+        benchmark_args.append(f'--gtest_filter={args.filter}')
+        config['benchmark_args'] = benchmark_args
     
     # Validate config
     if not config.get('benchmark_target'):
