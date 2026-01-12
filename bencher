@@ -1,0 +1,472 @@
+#!/usr/bin/env python3
+"""
+Bencher - Compare Google Benchmark results across git commits
+
+A developer tool for performance regression testing. Uses git worktrees
+to build and benchmark different commits without disrupting your working directory.
+"""
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Optional
+
+
+# ANSI color codes
+class Colors:
+    RED = '\033[0;31m'
+    GREEN = '\033[0;32m'
+    YELLOW = '\033[1;33m'
+    BLUE = '\033[0;34m'
+    CYAN = '\033[0;36m'
+    BOLD = '\033[1m'
+    NC = '\033[0m'  # No Color
+
+
+def print_header():
+    """Print the tool header."""
+    print(f"{Colors.BOLD}{Colors.CYAN}╔══════════════════════════════════════════════════════════════╗{Colors.NC}")
+    print(f"{Colors.BOLD}{Colors.CYAN}║                    Bencher - Benchmark Comparison            ║{Colors.NC}")
+    print(f"{Colors.BOLD}{Colors.CYAN}╚══════════════════════════════════════════════════════════════╝{Colors.NC}")
+    print()
+
+
+def run_cmd(cmd: list[str], cwd: Optional[Path] = None, capture: bool = True, 
+            check: bool = True, quiet: bool = False) -> subprocess.CompletedProcess:
+    """Run a command and return the result."""
+    try:
+        result = subprocess.run(
+            cmd,
+            cwd=cwd,
+            capture_output=capture,
+            text=True,
+            check=check,
+        )
+        return result
+    except subprocess.CalledProcessError as e:
+        if not quiet:
+            print(f"{Colors.RED}Command failed: {' '.join(cmd)}{Colors.NC}", file=sys.stderr)
+            if e.stderr:
+                print(e.stderr, file=sys.stderr)
+        raise
+
+
+def find_project_root(start_path: Path) -> Optional[Path]:
+    """Find the git repository root from the starting path."""
+    current = start_path.resolve()
+    while current != current.parent:
+        if (current / '.git').exists():
+            return current
+        current = current.parent
+    return None
+
+
+def load_config(project_root: Path) -> dict:
+    """Load configuration from .bencher.json or use defaults."""
+    config_path = project_root / '.bencher.json'
+    
+    defaults = {
+        'build_system': 'cmake',
+        'build_type': 'Release',
+        'benchmark_target': None,  # Must be specified
+        'cmake_generator': 'Ninja',
+        'cmake_flags': ['-DCMAKE_CXX_FLAGS=-O3 -DNDEBUG'],
+        'benchmark_args': [],
+        'worktree_dir': '.bench-worktrees',
+        'results_dir': '.bench-results',
+    }
+    
+    if config_path.exists():
+        with open(config_path) as f:
+            user_config = json.load(f)
+        defaults.update(user_config)
+    
+    return defaults
+
+
+def resolve_ref(project_root: Path, ref: str) -> str:
+    """Resolve a git ref to a short hash, or return CURRENT for working directory."""
+    if ref.upper() == 'CURRENT':
+        return 'CURRENT'
+    
+    try:
+        result = run_cmd(['git', 'rev-parse', '--short', ref], cwd=project_root, quiet=True)
+        return result.stdout.strip()
+    except subprocess.CalledProcessError:
+        print(f"{Colors.RED}Error: Cannot resolve ref '{ref}'{Colors.NC}", file=sys.stderr)
+        sys.exit(1)
+
+
+def setup_worktree(project_root: Path, worktree_path: Path, commit_hash: str):
+    """Set up a git worktree for the given commit."""
+    # Remove existing worktree if present
+    try:
+        run_cmd(['git', 'worktree', 'remove', '--force', str(worktree_path)], 
+                cwd=project_root, quiet=True, check=False)
+    except:
+        pass
+    
+    # Create new worktree
+    run_cmd(['git', 'worktree', 'add', str(worktree_path), commit_hash, '--quiet'],
+            cwd=project_root)
+
+
+def build_cmake(source_dir: Path, build_dir: Path, config: dict, quiet: bool = True):
+    """Build a CMake project."""
+    # Configure if needed
+    if not (build_dir / 'build.ninja').exists() and not (build_dir / 'Makefile').exists():
+        cmake_args = [
+            'cmake',
+            '-S', str(source_dir),
+            '-B', str(build_dir),
+            f'-DCMAKE_BUILD_TYPE={config["build_type"]}',
+        ]
+        
+        if config.get('cmake_generator'):
+            cmake_args.extend(['-G', config['cmake_generator']])
+        
+        for flag in config.get('cmake_flags', []):
+            cmake_args.append(flag)
+        
+        result = run_cmd(cmake_args, capture=True)
+        if not quiet and result.stdout:
+            print(result.stdout)
+    
+    # Build
+    build_args = ['cmake', '--build', str(build_dir)]
+    if config.get('benchmark_target'):
+        build_args.extend(['--target', config['benchmark_target']])
+    
+    run_cmd(build_args, capture=True)
+
+
+def run_benchmarks(exe_path: Path, output_path: Path, quick: bool = False, 
+                   extra_args: list[str] = None) -> Path:
+    """Run Google Benchmark executable and save JSON results."""
+    args = [
+        str(exe_path),
+        '--benchmark_format=json',
+        f'--benchmark_out={output_path}',
+        '--benchmark_report_aggregates_only=true',
+    ]
+    
+    if quick:
+        args.extend(['--benchmark_min_time=0.1s', '--benchmark_repetitions=1'])
+    else:
+        args.append('--benchmark_repetitions=3')
+    
+    if extra_args:
+        args.extend(extra_args)
+    
+    run_cmd(args, capture=True)
+    return output_path
+
+
+def load_benchmark_results(path: Path) -> dict[str, dict]:
+    """Load benchmark results from a JSON file."""
+    with open(path) as f:
+        data = json.load(f)
+    return {b['name']: b for b in data.get('benchmarks', [])}
+
+
+def get_base_names(benchmarks: dict, has_mean: bool) -> set[str]:
+    """Extract base benchmark names for comparison."""
+    names = set()
+    for name in benchmarks.keys():
+        if has_mean:
+            if '_mean' in name:
+                names.add(name.replace('_mean', ''))
+        else:
+            if not any(suffix in name for suffix in ['_median', '_stddev', '_cv']):
+                names.add(name)
+    return names
+
+
+def format_time(t: float, unit: str) -> str:
+    """Format time with auto-scaling units."""
+    # Convert to nanoseconds
+    if unit == 'us':
+        t = t * 1000
+    elif unit == 'ms':
+        t = t * 1e6
+    
+    # Auto-scale for display
+    if t >= 1e9:
+        return f"{t/1e9:.2f} s"
+    elif t >= 1e6:
+        return f"{t/1e6:.2f} ms"
+    elif t >= 1e3:
+        return f"{t/1e3:.2f} µs"
+    else:
+        return f"{t:.1f} ns"
+
+
+def compare_results(baseline_path: Path, compare_path: Path):
+    """Compare two benchmark result files and print a formatted table."""
+    baseline = load_benchmark_results(baseline_path)
+    compare = load_benchmark_results(compare_path)
+    
+    all_names = sorted(set(baseline.keys()) | set(compare.keys()))
+    has_mean = any('_mean' in name for name in all_names)
+    
+    # Detect suite differences
+    baseline_bases = get_base_names(baseline, has_mean)
+    compare_bases = get_base_names(compare, has_mean)
+    
+    only_in_baseline = baseline_bases - compare_bases
+    only_in_compare = compare_bases - baseline_bases
+    common = baseline_bases & compare_bases
+    
+    print(f"\n{Colors.BOLD}{Colors.CYAN}╔══════════════════════════════════════════════════════════════╗{Colors.NC}")
+    print(f"{Colors.BOLD}{Colors.CYAN}║                    Benchmark Comparison                      ║{Colors.NC}")
+    print(f"{Colors.BOLD}{Colors.CYAN}╚══════════════════════════════════════════════════════════════╝{Colors.NC}\n")
+    
+    # Show warnings if suites differ
+    if only_in_baseline or only_in_compare:
+        print(f"{Colors.YELLOW}⚠  Benchmark suites differ between commits{Colors.NC}\n")
+        
+        if only_in_baseline:
+            print(f"{Colors.CYAN}Only in baseline ({len(only_in_baseline)}):{Colors.NC}")
+            for name in sorted(only_in_baseline)[:5]:
+                print(f"  • {name}")
+            if len(only_in_baseline) > 5:
+                print(f"  ... and {len(only_in_baseline) - 5} more")
+            print()
+        
+        if only_in_compare:
+            print(f"{Colors.CYAN}Only in compare ({len(only_in_compare)}):{Colors.NC}")
+            for name in sorted(only_in_compare)[:5]:
+                print(f"  • {name}")
+            if len(only_in_compare) > 5:
+                print(f"  ... and {len(only_in_compare) - 5} more")
+            print()
+        
+        print(f"{Colors.CYAN}Comparing {len(common)} common benchmarks:{Colors.NC}\n")
+    
+    # Print header
+    print(f"{'Benchmark':<50} {'Baseline':>14} {'Compare':>14} {'Change':>10}")
+    print("─" * 90)
+    
+    for name in all_names:
+        # Filter based on result type
+        if has_mean:
+            if '_mean' not in name:
+                continue
+            display_name = name.replace('_mean', '')
+        else:
+            if any(suffix in name for suffix in ['_median', '_stddev', '_cv']):
+                continue
+            display_name = name
+        
+        b = baseline.get(name, {})
+        c = compare.get(name, {})
+        
+        b_time = b.get('real_time', 0)
+        c_time = c.get('real_time', 0)
+        
+        # Skip benchmarks not in both
+        if b_time <= 0 or c_time <= 0:
+            continue
+        
+        change = ((c_time - b_time) / b_time) * 100
+        
+        # Color coding
+        if change < -5:
+            color = Colors.GREEN
+            symbol = '▼'
+        elif change > 5:
+            color = Colors.RED
+            symbol = '▲'
+        else:
+            color = Colors.YELLOW
+            symbol = '●'
+        
+        unit = b.get('time_unit', 'ns')
+        print(f"{display_name:<50} {format_time(b_time, unit):>14} {format_time(c_time, unit):>14} {color}{symbol} {change:+.1f}%{Colors.NC}")
+    
+    print("─" * 90)
+    print("\n▼ = improvement (faster), ▲ = regression (slower), ● = within noise margin (±5%)")
+
+
+def run_for_ref(project_root: Path, config: dict, ref: str, commit_hash: str, 
+                name: str, results_dir: Path, worktree_dir: Path, quick: bool) -> Path:
+    """Build and run benchmarks for a given ref, return results path."""
+    result_file = results_dir / f"{name}_{commit_hash}.json"
+    
+    print(f"{Colors.BOLD}{'━' * 64}{Colors.NC}")
+    
+    if commit_hash == 'CURRENT':
+        # Use working directory
+        build_path = project_root / 'build'
+        source_path = project_root
+        print(f"{Colors.BLUE}[{name}]{Colors.NC} Building from {Colors.YELLOW}working directory{Colors.NC}...")
+    else:
+        # Use worktree
+        worktree_path = worktree_dir / commit_hash
+        build_path = worktree_path / 'build'
+        source_path = worktree_path
+        
+        # Check if we can reuse cached build
+        benchmark_target = config.get('benchmark_target', '')
+        benchmark_exe = build_path / benchmark_target
+        
+        if benchmark_exe.exists() and os.access(benchmark_exe, os.X_OK):
+            print(f"{Colors.GREEN}[{name}]{Colors.NC} Reusing cached build for {Colors.YELLOW}{ref} ({commit_hash}){Colors.NC}")
+        else:
+            print(f"{Colors.BLUE}[{name}]{Colors.NC} Setting up worktree for {Colors.YELLOW}{ref} ({commit_hash}){Colors.NC}")
+            setup_worktree(project_root, worktree_path, commit_hash)
+            print(f"{Colors.BLUE}[{name}]{Colors.NC} Building...")
+            build_cmake(source_path, build_path, config)
+    
+    # Build if needed
+    if commit_hash == 'CURRENT':
+        build_cmake(source_path, build_path, config)
+    
+    # Find benchmark executable
+    benchmark_target = config.get('benchmark_target', '')
+    benchmark_exe = build_path / benchmark_target
+    
+    if not benchmark_exe.exists():
+        print(f"{Colors.RED}Error: Benchmark executable not found: {benchmark_exe}{Colors.NC}", file=sys.stderr)
+        sys.exit(1)
+    
+    print(f"{Colors.BLUE}[{name}]{Colors.NC} Running benchmarks...")
+    run_benchmarks(benchmark_exe, result_file, quick=quick, extra_args=config.get('benchmark_args'))
+    print(f"{Colors.GREEN}[{name}]{Colors.NC} Results saved to {Colors.CYAN}{result_file}{Colors.NC}")
+    
+    return result_file
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description='Compare Google Benchmark results across git commits',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  bencher                          # Compare HEAD vs working directory (CURRENT)
+  bencher --quick                  # Same, but faster (less accurate)
+  bencher HEAD~1 HEAD              # Compare two commits
+  bencher main feature-branch      # Compare branches
+  bencher HEAD~5 CURRENT           # Compare commit vs working directory
+
+Special refs:
+  CURRENT    Use the current working directory (uncommitted changes)
+
+Configuration:
+  Create a .bencher.json file in your project root to configure:
+  {
+    "benchmark_target": "my_benchmarks",
+    "cmake_generator": "Ninja",
+    "cmake_flags": ["-DCMAKE_CXX_FLAGS=-O3"]
+  }
+        """
+    )
+    
+    parser.add_argument('baseline', nargs='?', default='HEAD',
+                        help='Git ref for baseline (default: HEAD)')
+    parser.add_argument('compare', nargs='?', default='CURRENT',
+                        help='Git ref to compare (default: CURRENT)')
+    parser.add_argument('-q', '--quick', action='store_true',
+                        help='Run benchmarks with minimal iterations (faster, less accurate)')
+    parser.add_argument('-t', '--target', 
+                        help='Benchmark target/executable name (overrides config)')
+    parser.add_argument('-C', '--directory', type=Path,
+                        help='Run in specified directory (default: current directory)')
+    parser.add_argument('--init', action='store_true',
+                        help='Create a sample .bencher.json configuration file')
+    
+    args = parser.parse_args()
+    
+    # Find project root
+    start_dir = args.directory or Path.cwd()
+    project_root = find_project_root(start_dir)
+    
+    if not project_root:
+        print(f"{Colors.RED}Error: Not in a git repository{Colors.NC}", file=sys.stderr)
+        sys.exit(1)
+    
+    # Handle --init
+    if args.init:
+        config_path = project_root / '.bencher.json'
+        if config_path.exists():
+            print(f"{Colors.YELLOW}Config file already exists: {config_path}{Colors.NC}")
+            sys.exit(1)
+        
+        sample_config = {
+            "benchmark_target": "benchmarks",
+            "build_type": "Release",
+            "cmake_generator": "Ninja",
+            "cmake_flags": ["-DCMAKE_CXX_FLAGS=-O3 -DNDEBUG"],
+            "benchmark_args": []
+        }
+        with open(config_path, 'w') as f:
+            json.dump(sample_config, f, indent=2)
+        print(f"{Colors.GREEN}Created config file: {config_path}{Colors.NC}")
+        print("Edit this file to configure your benchmark target and build settings.")
+        sys.exit(0)
+    
+    # Load config
+    config = load_config(project_root)
+    
+    # Override with CLI args
+    if args.target:
+        config['benchmark_target'] = args.target
+    
+    # Validate config
+    if not config.get('benchmark_target'):
+        print(f"{Colors.RED}Error: No benchmark target specified.{Colors.NC}", file=sys.stderr)
+        print(f"Either create a .bencher.json with 'benchmark_target', or use --target", file=sys.stderr)
+        sys.exit(1)
+    
+    # Resolve refs
+    baseline_hash = resolve_ref(project_root, args.baseline)
+    compare_hash = resolve_ref(project_root, args.compare)
+    
+    # Print header
+    print_header()
+    
+    if baseline_hash == 'CURRENT':
+        print(f"{Colors.BLUE}Baseline:{Colors.NC} {Colors.YELLOW}CURRENT (working directory){Colors.NC}")
+    else:
+        print(f"{Colors.BLUE}Baseline:{Colors.NC} {args.baseline} {Colors.YELLOW}({baseline_hash}){Colors.NC}")
+    
+    if compare_hash == 'CURRENT':
+        print(f"{Colors.BLUE}Compare:{Colors.NC}  {Colors.YELLOW}CURRENT (working directory){Colors.NC}")
+    else:
+        print(f"{Colors.BLUE}Compare:{Colors.NC}  {args.compare} {Colors.YELLOW}({compare_hash}){Colors.NC}")
+    print()
+    
+    # Set up directories
+    worktree_dir = project_root / config['worktree_dir']
+    results_dir = project_root / config['results_dir']
+    worktree_dir.mkdir(exist_ok=True)
+    results_dir.mkdir(exist_ok=True)
+    
+    # Run benchmarks
+    print(f"\n{Colors.BOLD}Phase 1: Running baseline benchmarks{Colors.NC}")
+    baseline_result = run_for_ref(
+        project_root, config, args.baseline, baseline_hash,
+        'baseline', results_dir, worktree_dir, args.quick
+    )
+    
+    print(f"\n{Colors.BOLD}Phase 2: Running comparison benchmarks{Colors.NC}")
+    compare_result = run_for_ref(
+        project_root, config, args.compare, compare_hash,
+        'compare', results_dir, worktree_dir, args.quick
+    )
+    
+    # Compare results
+    print(f"\n{Colors.BOLD}Phase 3: Comparing results{Colors.NC}")
+    compare_results(baseline_result, compare_result)
+    
+    print(f"\n{Colors.GREEN}{Colors.BOLD}✓ Comparison complete!{Colors.NC}")
+    print(f"Results saved in: {Colors.CYAN}{results_dir}{Colors.NC}")
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,11 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+
+# Test artifacts (should be in user's project, not here)
+.bench-worktrees/
+.bench-results/
