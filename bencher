@@ -138,7 +138,7 @@ def build_cmake(source_dir: Path, build_dir: Path, config: dict, quiet: bool = T
             print(result.stdout)
     
     # Build
-    build_args = ['cmake', '--build', str(build_dir)]
+    build_args = ['cmake', '--build', str(build_dir), '--config', config['build_type']]
     if config.get('benchmark_target'):
         build_args.extend(['--target', config['benchmark_target']])
     
@@ -379,6 +379,8 @@ Configuration:
                         help='Run in specified directory (default: current directory)')
     parser.add_argument('--init', action='store_true',
                         help='Create a sample .bencher.json configuration file')
+    parser.add_argument('--clean', action='store_true',
+                        help='Remove worktree and results directories')
     
     args = parser.parse_args()
     
@@ -408,6 +410,40 @@ Configuration:
             json.dump(sample_config, f, indent=2)
         print(f"{Colors.GREEN}Created config file: {config_path}{Colors.NC}")
         print("Edit this file to configure your benchmark target and build settings.")
+        sys.exit(0)
+    
+    # Handle --clean
+    if args.clean:
+        config = load_config(project_root)
+        worktree_dir = project_root / config['worktree_dir']
+        results_dir = project_root / config['results_dir']
+        
+        cleaned = False
+        if worktree_dir.exists():
+            # Remove git worktrees properly first
+            try:
+                result = run_cmd(['git', 'worktree', 'list', '--porcelain'], 
+                                cwd=project_root, quiet=True)
+                for line in result.stdout.split('\n'):
+                    if line.startswith('worktree ') and str(worktree_dir) in line:
+                        wt_path = line.replace('worktree ', '')
+                        run_cmd(['git', 'worktree', 'remove', '--force', wt_path],
+                                cwd=project_root, quiet=True, check=False)
+            except:
+                pass
+            shutil.rmtree(worktree_dir, ignore_errors=True)
+            print(f"{Colors.GREEN}Removed:{Colors.NC} {worktree_dir}")
+            cleaned = True
+        
+        if results_dir.exists():
+            shutil.rmtree(results_dir, ignore_errors=True)
+            print(f"{Colors.GREEN}Removed:{Colors.NC} {results_dir}")
+            cleaned = True
+        
+        if cleaned:
+            print(f"{Colors.GREEN}✓ Clean complete!{Colors.NC}")
+        else:
+            print(f"{Colors.YELLOW}Nothing to clean.{Colors.NC}")
         sys.exit(0)
     
     # Load config
