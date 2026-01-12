@@ -51,6 +51,8 @@ def run_cmd(cmd: list[str], cwd: Optional[Path] = None, capture: bool = True,
     except subprocess.CalledProcessError as e:
         if not quiet:
             print(f"{Colors.RED}Command failed: {' '.join(cmd)}{Colors.NC}", file=sys.stderr)
+            if e.stdout:
+                print(e.stdout, file=sys.stderr)
             if e.stderr:
                 print(e.stderr, file=sys.stderr)
         raise
